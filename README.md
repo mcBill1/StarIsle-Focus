@@ -1,14 +1,16 @@
 # 星屿 StarIsle Focus
 
-面向 Windows 10 1809 及以上、Windows 11 x64 的轻量专注工具。免费、GPL-3.0-only。当前预览版 **0.6.0** 提供应用统计、时长限制、专注钟、星空成长、报表与可选连接服务。完整计划见 [需求与路线](docs/requirements.md)。
+面向 Windows 10 1809 及以上、Windows 11 x64 的轻量专注工具。免费、GPL-3.0-only。当前预览版 **0.7.0** 提供应用统计、时长限制、专注钟、星空成长、报表与可选连接服务。完整计划见 [需求与路线](docs/requirements.md)。
 
 ![深色概览，数据为演示样例](docs/overview-small.png)
 
-[查看浅色主题效果](docs/light-small.png)
+[浅色概览](docs/light-small.png) · [应用管理](docs/apps-small.png) · [专注计时](docs/focus-small.png) · [外观设置](docs/settings-small.png)
+
+主窗口用 Tab 和 Shift+Tab 移动焦点，按 Enter 或空格执行操作。密码输入框用 Enter 提交。
 
 ## 安装
 
-[MSI 安装包](https://github.com/mcBill1/StarIsle-Focus/releases/download/v0.6.0/StarIsle-0.6.0-x64.msi) · [免安装单文件 EXE](https://github.com/mcBill1/StarIsle-Focus/releases/download/v0.6.0/starisle.exe)
+[MSI 安装包](https://github.com/mcBill1/StarIsle-Focus/releases/download/v0.7.0/StarIsle-0.7.0-x64.msi) · [免安装单文件 EXE](https://github.com/mcBill1/StarIsle-Focus/releases/download/v0.7.0/starisle.exe)
 
 选择一种即可。MSI 为当前用户安装并创建开始菜单入口，单文件直接运行。两种方式共用 `%LOCALAPPDATA%\StarIsle\local.db`。预览版尚未签名。关闭窗口后保留在托盘，右键可暂停、锁定电脑或退出。
 
@@ -69,7 +71,7 @@ pwsh -File package.ps1
 pwsh -File smoke.ps1
 ```
 
-MSI 与独立 EXE 写入 dist。冒烟测试要求退出已有实例，在临时目录载入示例数据，检查密码设置、错误密码、最小化、托盘、重启、键盘解锁和关闭密码锁。截图在本机生成。工作集包含共享系统库，私有字节与工作集是不同指标。
+MSI 与独立 EXE 写入 dist。冒烟测试要求退出已有实例，在临时目录载入示例数据，检查键盘切页、任务编辑、密码设置、错误密码、最小化、托盘、重启、键盘解锁和关闭密码锁。截图在本机生成。工作集包含共享系统库，私有字节与工作集是不同指标。
 
 本项目独立开发，未使用其他产品的代码、插画或音频。
 

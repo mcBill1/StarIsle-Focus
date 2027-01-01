@@ -65,6 +65,9 @@ struct Item {
     secs: u64,
 }
 struct App {
+    key: Option<usize>,
+    hover: Option<usize>,
+    scene: Option<ui::Scene>,
     idle_idx: usize,
     sky: usize,
     start: usize,
@@ -130,6 +133,9 @@ impl App {
         report::prune(&db, &day);
         db.run("CREATE TABLE IF NOT EXISTS limits(name TEXT PRIMARY KEY,once_max INTEGER,daily INTEGER,times INTEGER,day TEXT,cnt INTEGER)");
         let mut a = Self {
+            key: None,
+            hover: None,
+            scene: None,
             job: None,
             clock,
             categories,
@@ -381,6 +387,8 @@ unsafe fn act(w: HWND, a: &mut App, action: Action) {
         return;
     }
     a.hits.clear();
+    a.key = None;
+    a.hover = None;
     InvalidateRect(w, null_mut(), 0);
     match action {
         Action::Option(i) => {
@@ -583,7 +591,10 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
         WM_PAINT => ui::paint(w, a),
         WM_SETFOCUS => a.gate.focus(),
         WM_SIZE if k == SIZE_MINIMIZED as usize => {
+            a.scene = None;
             a.hits.clear();
+            a.key = None;
+            a.hover = None;
             a.gate.relock(w);
         }
         WM_SIZE | WM_SHOWWINDOW | WM_SETTINGCHANGE => {
@@ -597,11 +608,58 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
                 a.locked = k == 7;
                 if a.locked {
                     a.hits.clear();
+                    a.key = None;
+                    a.hover = None;
                     a.gate.relock(w);
                     a.cover.hide()
                 }
                 a.flush();
                 a.last = Instant::now()
+            }
+        }
+        windows_sys::Win32::UI::Controls::WM_MOUSELEAVE => {
+            if a.hover.take().is_some() {
+                InvalidateRect(w, null_mut(), 0);
+            }
+        }
+        WM_MOUSEMOVE => {
+            let pt = POINT {
+                x: l as i16 as i32,
+                y: (l >> 16) as i16 as i32,
+            };
+            let hit = a.hits.iter().position(|(r, _)| PtInRect(r, pt) != 0);
+            if hit.is_some() {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            }
+            if hit != a.hover {
+                if a.hover.is_none() {
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+                    TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: w,
+                        dwHoverTime: 0,
+                    });
+                }
+                a.hover = hit;
+                InvalidateRect(w, null_mut(), 0);
+            }
+        }
+        WM_KEYDOWN if k == 9 && !a.hits.is_empty() => {
+            let len = a.hits.len();
+            let rev = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(16) < 0;
+            a.key = Some(if rev {
+                (a.key.unwrap_or(0) + len - 1) % len
+            } else {
+                (a.key.unwrap_or(len - 1) + 1) % len
+            });
+            InvalidateRect(w, null_mut(), 0);
+        }
+        WM_KEYDOWN if k == 13 || k == 32 => {
+            if l & (1 << 30) == 0 {
+                if let Some((_, action)) = a.key.and_then(|i| a.hits.get(i)).cloned() {
+                    act(w, a, action)
+                }
             }
         }
         WM_LBUTTONUP => {
@@ -617,7 +675,10 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
             }
         }
         WM_CLOSE => {
+            a.scene = None;
             a.hits.clear();
+            a.key = None;
+            a.hover = None;
             a.gate.relock(w);
             a.flush();
             if tray(w, a, NIM_MODIFY) {

@@ -23,12 +23,24 @@ public class StarTest {
    IntPtr db;
    if(sqlite3_open(path,out db)!=0) throw new Exception("Open fixture failed");
    try{
-    var sql=@"CREATE TABLE apps(name TEXT PRIMARY KEY,category INTEGER,kind INTEGER);
+    var sql=@"CREATE TABLE kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+      INSERT INTO kv VALUES('pause','1'),('theme','2');
+      CREATE TABLE focus(day TEXT PRIMARY KEY,sec INTEGER,leaves INTEGER,met INTEGER);
+      INSERT INTO focus VALUES('$day',4500,1,0);
+      WITH RECURSIVE days(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM days WHERE n<7)
+        INSERT INTO focus SELECT date('$day','-'||n||' days'),7200,n%2,1 FROM days;
+      CREATE TABLE apps(name TEXT PRIMARY KEY,category INTEGER,kind INTEGER);
       INSERT INTO apps VALUES('code.exe',1,1),('notepad.exe',6,0),('spotify.exe',3,2),('wechat.exe',2,0);
       CREATE TABLE usage(day TEXT,h INTEGER,name TEXT,sec INTEGER,PRIMARY KEY(day,h,name));
+      WITH RECURSIVE days(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM days WHERE n<83)
+        INSERT INTO usage SELECT date('$day','-'||n||' days'),column1,column2,(n*743+1300)%3600
+          FROM days CROSS JOIN (VALUES (8,''),(8,'code.exe'),(9,''),(9,'code.exe'),(10,''),(10,'wechat.exe'),(11,''),(11,'spotify.exe'))
+          WHERE n%9<>0;
       INSERT INTO usage SELECT '$day',column1,column2,column3 FROM (VALUES
         (9,'',2700),(9,'code.exe',2700),(10,'',2490),(10,'code.exe',2200),(10,'notepad.exe',30),
-        (10,'wechat.exe',260),(12,'',1420),(12,'spotify.exe',1420),(14,'',700),(14,'wechat.exe',700));";
+        (10,'wechat.exe',260),(12,'',1420),(12,'spotify.exe',1420),(14,'',700),(14,'wechat.exe',700),
+        (8,'',840),(8,'code.exe',840),(11,'',1860),(11,'code.exe',1860),(13,'',320),(13,'wechat.exe',320),
+        (15,'',2100),(15,'code.exe',2100),(16,'',1620),(16,'spotify.exe',1620),(17,'',590),(17,'wechat.exe',590));";
     sql=sql.Replace("$day",DateTime.Now.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture));
     if(sqlite3_exec(db,sql,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero)!=0) throw new Exception("Seed fixture failed");
    }finally{sqlite3_close(db);}
@@ -88,19 +100,16 @@ try{
  Get-AppView overview
  Invoke-AppClick 76 169
  Get-AppView apps
- Invoke-AppClick 75 222
+ foreach($key in 9,9,9,13){[void][StarTest]::PostMessage($w,256,$key,0)}
+ Start-Sleep -Milliseconds 300
  Invoke-AppClick 798 202
  $dialog=[StarTest]::GetLastActivePopup($w)
  if($dialog -eq $w -or $dialog -eq [IntPtr]::Zero){throw 'Missing task prompt'}
  $field=[StarTest]::FindWindowEx($dialog,[IntPtr]::Zero,"Edit",[IntPtr]::Zero)
  if($field -eq [IntPtr]::Zero){throw 'No task field'}
- [StarTest]::SetWindowText($field,'Reading')
+ [StarTest]::SetWindowText($field,'阅读与笔记')
  [void][StarTest]::PostMessage($dialog,273,1,0)
  Start-Sleep -Milliseconds 350
- Invoke-AppClick 461 119
- Invoke-AppClick 282 393
- Get-AppView focus
- Invoke-AppClick 282 393
  Invoke-AppClick 75 269
  Get-AppView stars
  Invoke-AppClick 75 319
@@ -111,15 +120,21 @@ try{
  Get-AppView services
  Invoke-AppClick 73 544
  Get-AppView settings
- Invoke-AppClick 630 134
+ Invoke-AppClick 600 163
  Invoke-AppClick 76 121
  Get-AppView light
  Invoke-AppClick 73 544
- Invoke-AppClick 748 134
+ Invoke-AppClick 731 163
+ Invoke-AppClick 825 42
+ Invoke-AppClick 75 222
+ Invoke-AppClick 282 453
+ Get-AppView focus
+ Invoke-AppClick 282 453
+ Invoke-AppClick 73 544
  function Get-EditField([IntPtr]$last=[IntPtr]::Zero){
    [StarTest]::FindWindowEx($w,$last,"Edit",[IntPtr]::Zero)
  }
- Invoke-AppClick 503 279
+ Invoke-AppClick 503 447
  $first=Get-EditField
  $second=Get-EditField $first
  if($first -eq [IntPtr]::Zero -or $second -eq [IntPtr]::Zero){throw "Missing password setup"}
@@ -172,7 +187,7 @@ try{
  Start-Sleep -Milliseconds 650
  if((Get-EditField) -ne [IntPtr]::Zero){throw "Keyboard unlock after restart failed"}
  Invoke-AppClick 73 544
- Invoke-AppClick 503 279
+ Invoke-AppClick 503 447
  if((Get-EditField) -eq [IntPtr]::Zero){throw "Missing password removal prompt"}
  [StarTest]::SetWindowText((Get-EditField),$pass)
  Invoke-AppClick 441 380
