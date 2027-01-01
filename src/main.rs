@@ -1,0 +1,544 @@
+#![windows_subsystem = "windows"]
+mod db;
+mod ui;
+mod watch;
+use db::{q, Db};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem::{size_of, zeroed},
+    ptr::null_mut,
+    time::Instant,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::*, RemoteDesktop::*, SystemInformation::*},
+    UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
+};
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn date() -> (String, usize) {
+    let t = unsafe {
+        let mut t = zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    (
+        format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay),
+        t.wHour as usize,
+    )
+}
+const CAT: [&str; 7] = [
+    "未分类",
+    "效率与学习",
+    "社交通讯",
+    "娱乐",
+    "游戏",
+    "生活",
+    "工具",
+];
+const KIND: [&str; 4] = ["中性", "有益", "分心", "不记录"];
+fn category(name: &str) -> usize {
+    match name.trim_end_matches(".exe") {
+        "code" | "devenv" | "excel" | "winword" | "powerpnt" | "notion" | "obsidian" | "codex" => 1,
+        "wechat" | "weixin" | "qq" | "telegram" | "discord" => 2,
+        "spotify" | "bilibili" | "cloudmusic" | "douyin" => 3,
+        "steam" | "epicgameslauncher" => 4,
+        "explorer" | "windowsterminal" | "notepad" | "taskmgr" => 6,
+        _ => 0,
+    }
+}
+#[derive(Default)]
+struct Item {
+    cat: usize,
+    kind: usize,
+    secs: u64,
+}
+struct App {
+    db: Db,
+    day: String,
+    hour: usize,
+    bars: [u64; 24],
+    items: BTreeMap<String, Item>,
+    pending: BTreeMap<String, u64>,
+    paused: bool,
+    locked: bool,
+    last: Instant,
+    failed: bool,
+    theme: usize,
+    color: usize,
+    page: usize,
+    offset: usize,
+    hits: Vec<(RECT, Action)>,
+    icon: HICON,
+    restore: u32,
+}
+#[derive(Clone)]
+enum Action {
+    Scan,
+    Page(usize),
+    Pause,
+    Next(i32),
+    Category(String),
+    Kind(String),
+    Theme,
+    Color(usize),
+    Add,
+    Clear,
+    Quit,
+    Show,
+}
+impl App {
+    fn load(db: Db, icon: HICON) -> Self {
+        let (day, hour) = date();
+        let mut a = Self {
+            paused: db.read("pause") > 0,
+            locked: false,
+            last: Instant::now(),
+            theme: db.read("theme") % 3,
+            color: db.read("color") % 6,
+            db,
+            day,
+            hour,
+            bars: [0; 24],
+            items: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            failed: false,
+            page: 0,
+            offset: 0,
+            hits: vec![],
+            icon,
+            restore: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+        };
+        for r in
+            a.db.run("select name,category,kind from apps")
+                .unwrap_or_default()
+        {
+            a.items.insert(
+                r[0].clone(),
+                Item {
+                    cat: r[1].parse::<usize>().unwrap_or(0) % 7,
+                    kind: r[2].parse::<usize>().unwrap_or(0) % 4,
+                    secs: 0,
+                },
+            );
+        }
+        for r in
+            a.db.run(&format!(
+                "select h,name,sec from usage where day={}",
+                q(&a.day)
+            ))
+            .unwrap_or_default()
+        {
+            let t = r[2].parse().unwrap_or(0);
+            if r[1].is_empty() {
+                a.bars[r[0].parse::<usize>().unwrap_or(0) % 24] = t
+            } else {
+                a.ensure(&r[1]).secs += t
+            }
+        }
+        a
+    }
+    fn ensure(&mut self, n: &str) -> &mut Item {
+        self.items.entry(n.into()).or_insert_with(|| Item {
+            cat: category(n),
+            ..Default::default()
+        })
+    }
+    fn save(&mut self, n: &str) {
+        let i = &self.items[n];
+        self.failed = self
+            .db
+            .run(&format!(
+                "INSERT OR REPLACE INTO apps VALUES({},{},{})",
+                q(n),
+                i.cat,
+                i.kind
+            ))
+            .is_none()
+    }
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut s = String::from("BEGIN;");
+        for (name, t) in &self.pending {
+            let d = q(&self.day);
+            let h = self.hour;
+            let n = q(name);
+            s+=&format!("INSERT OR IGNORE INTO usage VALUES({d},{h},{n},0);UPDATE usage SET sec=sec+{t} WHERE day={d} AND h={h} AND name={n};");
+        }
+        s += "COMMIT;";
+        self.failed = self.db.run(&s).is_none();
+        if !self.failed {
+            self.pending.clear()
+        }
+    }
+    fn record(&mut self, apps: BTreeSet<String>, t: u64) {
+        let mut counted = false;
+        for n in apps {
+            if !self.items.contains_key(&n) {
+                self.ensure(&n);
+                self.save(&n)
+            }
+            let i = self.items.get_mut(&n).unwrap();
+            if i.kind == 3 {
+                continue;
+            }
+            i.secs += t;
+            *self.pending.entry(n).or_default() += t;
+            counted = true;
+        }
+        if counted {
+            self.bars[self.hour] += t;
+            *self.pending.entry(String::new()).or_default() += t;
+        }
+        if self.pending.get("").copied().unwrap_or(0) >= 20 {
+            self.flush()
+        }
+    }
+    fn tick(&mut self) {
+        let (d, h) = date();
+        if self.day != d || self.hour != h {
+            self.flush();
+            if !self.pending.is_empty() {
+                return;
+            }
+            if self.day != d {
+                self.day = d;
+                self.bars = [0; 24];
+                for i in self.items.values_mut() {
+                    i.secs = 0
+                }
+            }
+            self.hour = h
+        }
+        let t = self.last.elapsed().as_secs();
+        if t == 0 {
+            return;
+        }
+        self.last += std::time::Duration::from_secs(t);
+        if self.paused || self.locked || t > 5 || watch::idle() {
+            self.flush();
+            return;
+        }
+        self.record(watch::visible(), t)
+    }
+}
+unsafe fn tray(w: HWND, a: &App, op: u32) -> bool {
+    let mut d: NOTIFYICONDATAW = zeroed();
+    d.cbSize = size_of::<NOTIFYICONDATAW>() as _;
+    d.hWnd = w;
+    d.uID = 1;
+    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    d.uCallbackMessage = WM_APP + 2;
+    d.hIcon = a.icon;
+    let s = wide(if a.paused {
+        "星屿 · 已暂停"
+    } else {
+        "星屿 · 记录中"
+    });
+    d.szTip[..s.len()].copy_from_slice(&s);
+    Shell_NotifyIconW(op, &d) != 0
+}
+unsafe fn menu(w: HWND, names: &[&str]) -> Option<usize> {
+    let m = CreatePopupMenu();
+    for (i, n) in names.iter().enumerate() {
+        AppendMenuW(m, MF_STRING, i + 1, wide(n).as_ptr());
+    }
+    let mut p = zeroed();
+    GetCursorPos(&mut p);
+    SetForegroundWindow(w);
+    let id = TrackPopupMenu(
+        m,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        p.x,
+        p.y,
+        0,
+        w,
+        null_mut(),
+    );
+    DestroyMenu(m);
+    (id as usize).checked_sub(1)
+}
+unsafe fn show(w: HWND) {
+    ShowWindow(w, SW_RESTORE);
+    SetForegroundWindow(w);
+}
+unsafe fn act(w: HWND, a: &mut App, action: Action) {
+    match action {
+        Action::Quit => {
+            PostMessageW(w, WM_APP + 3, 0, 0);
+        }
+        Action::Show => show(w),
+        Action::Page(i) => {
+            a.page = i;
+            a.offset = 0
+        }
+        Action::Next(i) => a.offset = a.offset.saturating_add_signed(i as isize),
+        Action::Pause => {
+            a.flush();
+            a.paused = !a.paused;
+            a.last = Instant::now();
+            a.failed = !a.db.set("pause", a.paused as _);
+            tray(w, a, NIM_MODIFY);
+        }
+        Action::Category(n) => {
+            if let Some(v) = menu(w, &CAT) {
+                a.ensure(&n).cat = v;
+                a.save(&n)
+            }
+        }
+        Action::Kind(n) => {
+            if let Some(v) = menu(w, &KIND) {
+                a.ensure(&n).kind = v;
+                a.save(&n)
+            }
+        }
+        Action::Theme => {
+            if let Some(v) = menu(w, &["跟随系统", "浅色", "深色"]) {
+                a.theme = v;
+                a.failed = !a.db.set("theme", v)
+            }
+        }
+        Action::Color(i) => {
+            a.color = i;
+            a.failed = !a.db.set("color", i)
+        }
+        Action::Scan => {
+            let mut n = 0;
+            for name in watch::installed() {
+                if !a.items.contains_key(&name) {
+                    a.ensure(&name);
+                    a.save(&name);
+                    n += 1
+                }
+            }
+            a.offset = 0;
+            MessageBoxW(
+                w,
+                wide(&format!("新增 {n} 个已注册应用")).as_ptr(),
+                wide("星屿").as_ptr(),
+                MB_OK,
+            );
+        }
+        Action::Add => {
+            use windows_sys::Win32::UI::Controls::Dialogs::*;
+            let mut f: OPENFILENAMEW = zeroed();
+            let mut path = [0u16; 2048];
+            f.lStructSize = size_of::<OPENFILENAMEW>() as _;
+            f.hwndOwner = w;
+            let filter = wide("应用程序\0*.exe\0");
+            f.lpstrFilter = filter.as_ptr();
+            f.lpstrFile = path.as_mut_ptr();
+            f.nMaxFile = 2048;
+            f.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+            if GetOpenFileNameW(&mut f) != 0 {
+                let s = String::from_utf16_lossy(
+                    &path[..path.iter().position(|c| *c == 0).unwrap_or(2048)],
+                );
+                let n = s.rsplit('\\').next().unwrap_or("").to_lowercase();
+                a.ensure(&n);
+                a.save(&n);
+                a.offset = a.items.keys().position(|x| x == &n).unwrap_or(0) / 8 * 8;
+            }
+        }
+        Action::Clear => {
+            if MessageBoxW(
+                w,
+                wide("永久删除全部使用时长？分类与隐私设置将保留。").as_ptr(),
+                wide("星屿").as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            ) == IDYES
+            {
+                a.failed = a.db.run("DELETE FROM usage;").is_none();
+                if !a.failed {
+                    a.pending.clear();
+                    a.bars = [0; 24];
+                    for i in a.items.values_mut() {
+                        i.secs = 0;
+                    }
+                }
+            }
+        }
+    }
+    InvalidateRect(w, null_mut(), 0);
+}
+
+unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut std::cell::RefCell<App>;
+    if ptr.is_null() {
+        return DefWindowProcW(w, m, k, l);
+    }
+    let Ok(mut app) = (*ptr).try_borrow_mut() else {
+        return DefWindowProcW(w, m, k, l);
+    };
+    let a = &mut *app;
+    match m {
+        WM_TIMER => {
+            a.tick();
+            if IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
+                InvalidateRect(w, null_mut(), 0);
+            }
+        }
+        WM_PAINT => ui::paint(w, a),
+        WM_ERASEBKGND => return 1,
+        WM_WTSSESSION_CHANGE => {
+            if k == 7 || k == 8 {
+                a.locked = k == 7;
+                a.flush();
+                a.last = Instant::now()
+            }
+        }
+        WM_LBUTTONUP => {
+            let x = l as i16 as i32;
+            let y = (l >> 16) as i16 as i32;
+            if let Some((_, cmd)) = a
+                .hits
+                .iter()
+                .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+                .cloned()
+            {
+                act(w, a, cmd)
+            }
+        }
+        WM_CLOSE => {
+            a.flush();
+            if tray(w, a, NIM_MODIFY) {
+                ShowWindow(w, SW_HIDE);
+            } else {
+                PostMessageW(w, WM_APP + 3, 0, 0);
+            }
+        }
+        WM_ENDSESSION => a.flush(),
+        msg if msg == a.restore => {
+            tray(w, a, NIM_ADD);
+        }
+        msg if msg == WM_APP + 2 => match l as u32 {
+            WM_LBUTTONUP => show(w),
+            WM_RBUTTONUP => {
+                if let Some(i) = menu(
+                    w,
+                    &[
+                        "打开星屿",
+                        if a.paused {
+                            "继续记录"
+                        } else {
+                            "暂停记录"
+                        },
+                        "退出星屿",
+                    ],
+                ) {
+                    act(w, a, [Action::Show, Action::Pause, Action::Quit][i].clone())
+                }
+            }
+            _ => (),
+        },
+        msg if msg == WM_APP + 3 => {
+            a.flush();
+            tray(w, a, NIM_DELETE);
+            WTSUnRegisterSessionNotification(w);
+            SetWindowLongPtrW(w, GWLP_USERDATA, 0);
+            DestroyWindow(w);
+            PostQuitMessage(0);
+        }
+        _ => {
+            drop(app);
+            return DefWindowProcW(w, m, k, l);
+        }
+    }
+    0
+}
+fn main() {
+    unsafe {
+        SetProcessDPIAware();
+        let class = wide("StarIsle.Focus.App");
+        let old = FindWindowW(class.as_ptr(), null_mut());
+        if !old.is_null() {
+            show(old);
+            return;
+        }
+        let path =
+            std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("StarIsle");
+        let _ = std::fs::create_dir_all(&path);
+        let Some(db) = Db::new(&path.join("local.db").to_string_lossy()) else {
+            MessageBoxW(
+                null_mut(),
+                wide("无法打开本地数据库").as_ptr(),
+                wide("星屿").as_ptr(),
+                MB_ICONERROR,
+            );
+            return;
+        };
+        let inst = GetModuleHandleW(null_mut());
+        let icon = ui::make_icon();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd),
+            hIcon: icon,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hInstance: inst,
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        };
+        RegisterClassW(&wc);
+        let mut work: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
+        let scale = (GetDpiForSystem() as f32 / 96.)
+            .min((work.right - work.left) as f32 / 960.)
+            .min((work.bottom - work.top) as f32 / 720.);
+        let width = (940. * scale) as i32;
+        let height = (690. * scale) as i32;
+        let mut a = std::cell::RefCell::new(App::load(db, icon));
+        let w = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("星屿  ·  StarIsle").as_ptr(),
+            WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX & !WS_THICKFRAME,
+            (work.right + work.left - width) / 2,
+            (work.bottom + work.top - height) / 2,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            inst,
+            null_mut(),
+        );
+        if w.is_null() {
+            return;
+        }
+        SetWindowLongPtrW(w, GWLP_USERDATA, &mut a as *mut _ as isize);
+        WTSRegisterSessionNotification(w, 0);
+        SetTimer(w, 1, 2000, None);
+        if !tray(w, &a.borrow(), NIM_ADD) || !std::env::args().any(|v| v == "--tray") {
+            show(w)
+        }
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        DestroyIcon(icon);
+    }
+}
+#[test]
+fn multi_window_privacy() {
+    {
+        let mut a = App::load(Db::new(":memory:").unwrap(), null_mut());
+        a.ensure("private").kind = 3;
+        a.record(
+            ["editor", "editor", "media", "private"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            30,
+        );
+        assert_eq!(a.bars.iter().sum::<u64>(), 30);
+        assert_eq!(a.items["editor"].secs, 30);
+        assert_eq!(a.items["media"].secs, 30);
+        assert_eq!(a.items["private"].secs, 0);
+        let b = App::load(a.db, null_mut());
+        assert_eq!(b.items["editor"].secs, 30);
+        assert_eq!(b.bars.iter().sum::<u64>(), 30);
+    }
+}

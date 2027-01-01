@@ -1,0 +1,14 @@
+/target/
+/dist/
+*.srt
+*.txt
+/专注星空-*.md
+*.db*
+*.sqlite*
+.env*
+*.pfx
+*.key
+*.log
+.vscode/
+.idea/
+
