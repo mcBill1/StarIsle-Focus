@@ -85,13 +85,14 @@ pub fn name_for(hwnd: HWND) -> Option<String> {
     }
 }
 
-pub fn idle() -> bool {
+pub fn idle(idx: usize) -> bool {
     unsafe {
         let mut info = LASTINPUTINFO {
             cbSize: std::mem::size_of::<LASTINPUTINFO>() as _,
             dwTime: 0,
         };
-        GetLastInputInfo(&mut info) == 0 || GetTickCount().wrapping_sub(info.dwTime) > 180000
+        GetLastInputInfo(&mut info) == 0
+            || GetTickCount().wrapping_sub(info.dwTime) > [3, 1, 5, 10, 30][idx % 5] * 60000
     }
 }
 struct Scan {

@@ -1,6 +1,11 @@
 #![windows_subsystem = "windows"]
+mod ai;
+mod browser;
+mod focus;
 mod limits;
 mod privacy;
+mod prompt;
+mod report;
 use privacy::{Gate, Mode};
 mod db;
 mod ui;
@@ -60,6 +65,13 @@ struct Item {
     secs: u64,
 }
 struct App {
+    idle_idx: usize,
+    sky: usize,
+    start: usize,
+    job: Option<(bool, ai::Task)>,
+    categories: Vec<String>,
+    report: report::Report,
+    clock: focus::Clock,
     gate: Gate,
     cover: limits::Cover,
     redraw: Instant,
@@ -83,6 +95,11 @@ struct App {
 }
 #[derive(Clone)]
 enum Action {
+    Option(usize),
+    Browser(usize),
+    Ai(usize),
+    Report(usize),
+    Focus(usize),
     Rule(String),
     Password,
     Lock,
@@ -105,8 +122,18 @@ enum Action {
 impl App {
     fn load(db: Db, icon: HICON) -> Self {
         let (day, hour) = date();
+        db.run("CREATE TABLE IF NOT EXISTS rules(domain TEXT,path TEXT,mode TEXT,PRIMARY KEY(domain,path))");
+        db.run("CREATE TABLE IF NOT EXISTS sites(day TEXT,h INTEGER,domain TEXT,sec INTEGER,PRIMARY KEY(day,h,domain));");
+        let mut categories = CAT.map(String::from).to_vec();
+        categories.extend(db.get("custom").lines().map(String::from));
+        let clock = focus::Clock::new(&db, &day);
+        report::prune(&db, &day);
         db.run("CREATE TABLE IF NOT EXISTS limits(name TEXT PRIMARY KEY,once_max INTEGER,daily INTEGER,times INTEGER,day TEXT,cnt INTEGER)");
         let mut a = Self {
+            job: None,
+            clock,
+            categories,
+            report: Default::default(),
             gate: Gate::load(&db),
             cover: limits::Cover::default(),
             redraw: Instant::now(),
@@ -114,7 +141,11 @@ impl App {
             locked: false,
             last: Instant::now(),
             theme: db.read("theme") % 3,
-            color: db.read("color") % 6,
+            color: db.read("color") % 7,
+            sky: db.read("sky") % 3,
+            idle_idx: db.read("idle") % 5,
+            start: db.read("start") % 7,
+            page: db.read("start") % 7,
             db,
             day,
             hour,
@@ -122,7 +153,7 @@ impl App {
             items: BTreeMap::new(),
             pending: BTreeMap::new(),
             failed: false,
-            page: 0,
+
             offset: 0,
             hits: vec![],
             icon,
@@ -135,7 +166,10 @@ impl App {
             a.items.insert(
                 r[0].clone(),
                 Item {
-                    cat: r[1].parse::<usize>().unwrap_or(0) % 7,
+                    cat: r[1]
+                        .parse::<usize>()
+                        .unwrap_or(0)
+                        .min(a.categories.len() - 1),
                     kind: r[2].parse::<usize>().unwrap_or(0) % 4,
                     secs: 0,
                     rule: Default::default(),
@@ -191,6 +225,9 @@ impl App {
             .is_none()
     }
     fn flush(&mut self) {
+        if self.clock.today != self.clock.last_saved && !self.clock.save(&self.db, &self.day) {
+            self.failed = true;
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -238,7 +275,11 @@ impl App {
                 return;
             }
             if self.day != d {
+                self.clock.today = 0;
+                self.clock.last_saved = 0;
+                self.clock.leaves = 0;
                 self.day = d;
+                report::prune(&self.db, &self.day);
                 self.bars = [0; 24];
                 for i in self.items.values_mut() {
                     i.secs = 0;
@@ -253,12 +294,21 @@ impl App {
             return;
         }
         self.last += std::time::Duration::from_secs(t);
-        if self.paused || self.locked || t > 5 || watch::idle() {
+        if self.paused || self.locked || t > 5 || watch::idle(self.idle_idx) {
             self.flush();
             if self.paused || self.locked {
                 self.cover.hide()
             }
             return;
+        }
+        if self.clock.tick(t) {
+            self.clock.refresh();
+            if self.page == 3 || self.page == 4 {
+                InvalidateRect(w, null_mut(), 0);
+            }
+        }
+        if self.clock.today.saturating_sub(self.clock.last_saved) >= 30 {
+            self.flush()
         }
         let mut visible = watch::visible();
         if self.items.values().any(|i| i.rule.on()) || !self.cover.target.is_null() {
@@ -331,7 +381,23 @@ unsafe fn act(w: HWND, a: &mut App, action: Action) {
         return;
     }
     a.hits.clear();
+    InvalidateRect(w, null_mut(), 0);
     match action {
+        Action::Option(i) => {
+            let (name, labels, selected): (&str, &[&str], &mut usize) = match i {
+                0 => ("start", &ui::PAGES, &mut a.start),
+                1 => ("idle", &ui::IDLE, &mut a.idle_idx),
+                _ => ("sky", &ui::SKY, &mut a.sky),
+            };
+            if let Some(v) = menu(w, labels) {
+                *selected = v;
+                a.failed = !a.db.set(name, v);
+            }
+        }
+        Action::Browser(i) => browser::action(w, a, i),
+        Action::Ai(i) => ai::start(w, a, i),
+        Action::Report(k) => report::action(w, a, k),
+        Action::Focus(k) => focus::action(w, a, k),
         Action::LockPC => {
             if windows_sys::Win32::System::Shutdown::LockWorkStation() == 0 {
                 MessageBoxW(
@@ -363,6 +429,9 @@ unsafe fn act(w: HWND, a: &mut App, action: Action) {
         }
         Action::Show => show(w),
         Action::Page(i) => {
+            if i == 5 {
+                a.flush()
+            }
             a.page = i;
             a.offset = 0
         }
@@ -370,6 +439,9 @@ unsafe fn act(w: HWND, a: &mut App, action: Action) {
         Action::Pause => {
             a.flush();
             a.paused = !a.paused;
+            if a.paused && a.clock.running {
+                focus::action(w, a, 4);
+            }
             if a.paused {
                 a.cover.hide()
             }
@@ -378,7 +450,25 @@ unsafe fn act(w: HWND, a: &mut App, action: Action) {
             tray(w, a, NIM_MODIFY);
         }
         Action::Category(n) => {
-            if let Some(v) = menu(w, &CAT) {
+            let mut names = a.categories.iter().map(String::as_str).collect::<Vec<_>>();
+            names.push("＋ 新建分类");
+            if let Some(v) = menu(w, &names) {
+                if v == a.categories.len() {
+                    let Some(name) = prompt::ask(w, "新分类（最多 12 个字符）", "", false)
+                    else {
+                        return;
+                    };
+                    if name.is_empty()
+                        || name.chars().count() > 12
+                        || a.categories.contains(&name)
+                        || name.contains(['\n', '\r'])
+                    {
+                        prompt::note(w, "分类名称无效或重复");
+                        return;
+                    }
+                    a.categories.push(name);
+                    a.db.put("custom", &a.categories[7..].join("\n"));
+                }
                 a.ensure(&n).cat = v;
                 a.save(&n)
             }
@@ -447,7 +537,9 @@ unsafe fn act(w: HWND, a: &mut App, action: Action) {
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
             ) == IDYES
             {
-                a.failed = a.db.run("DELETE FROM usage;").is_none();
+                a.failed =
+                    a.db.run("BEGIN;DELETE FROM usage;DELETE FROM sites;DELETE FROM tasks;COMMIT;")
+                        .is_none();
                 if !a.failed {
                     a.pending.clear();
                     a.bars = [0; 24];
@@ -476,6 +568,7 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
             let count = a.items.len();
             let hour = a.hour;
             a.tick(w);
+            ai::poll(w, a);
             let changed =
                 empty != a.bars.iter().all(|b| *b == 0) || count != a.items.len() || hour != a.hour;
             if a.gate.mode == Mode::Open
@@ -551,12 +644,24 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
                         },
                         "锁定电脑",
                         "退出星屿",
+                        if a.clock.running {
+                            "暂停专注"
+                        } else {
+                            "开始专注"
+                        },
                     ],
                 ) {
                     act(
                         w,
                         a,
-                        [Action::Show, Action::Pause, Action::LockPC, Action::Quit][i].clone(),
+                        [
+                            Action::Show,
+                            Action::Pause,
+                            Action::LockPC,
+                            Action::Quit,
+                            Action::Focus(4),
+                        ][i]
+                            .clone(),
                     )
                 }
             }
@@ -581,7 +686,38 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
     }
     0
 }
+fn data_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("StarIsle")
+}
+unsafe fn pick_file(w: HWND, filter: &str, save: bool) -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut f: OPENFILENAMEW = zeroed();
+    let mut path = [0u16; 2048];
+    let filter = wide(filter);
+    f.lStructSize = size_of::<OPENFILENAMEW>() as _;
+    f.hwndOwner = w;
+    f.lpstrFilter = filter.as_ptr();
+    f.lpstrFile = path.as_mut_ptr();
+    f.nMaxFile = 2048;
+    f.Flags = OFN_NOCHANGEDIR
+        | if save {
+            OFN_OVERWRITEPROMPT
+        } else {
+            OFN_FILEMUSTEXIST
+        };
+    let ok = if save {
+        GetSaveFileNameW(&mut f)
+    } else {
+        GetOpenFileNameW(&mut f)
+    };
+    (ok != 0).then(|| {
+        String::from_utf16_lossy(&path[..path.iter().position(|x| *x == 0).unwrap_or(2048)])
+    })
+}
 fn main() {
+    if browser::native() {
+        return;
+    }
     unsafe {
         SetProcessDPIAware();
         let class = wide("StarIsle.Focus.App");
@@ -590,8 +726,7 @@ fn main() {
             show(old);
             return;
         }
-        let path =
-            std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("StarIsle");
+        let path = data_dir();
         let _ = std::fs::create_dir_all(&path);
         let Some(db) = Db::new(&path.join("local.db").to_string_lossy()) else {
             MessageBoxW(

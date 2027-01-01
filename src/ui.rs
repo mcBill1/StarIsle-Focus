@@ -1,6 +1,37 @@
 use super::*;
 use windows_sys::Win32::System::Registry::*;
-const COLORS: [u32; 6] = [0x2265bd, 0x058374, 0xb96011, 0xb6406d, 0x7650bb, 0x49596b];
+pub const PAGES: [&str; 7] = [
+    "今日概览",
+    "应用管理",
+    "设置",
+    "专注计时",
+    "我的星空",
+    "使用报表",
+    "连接服务",
+];
+pub const SKY: [&str; 3] = ["极简", "深空", "梦幻"];
+pub const IDLE: [&str; 5] = ["3min", "1min", "5min", "10min", "30min"];
+const COLORS: [u32; 7] = [
+    0x2265bd, 0x058374, 0xb96011, 0xb6406d, 0x7650bb, 0x49596b, 0x287433,
+];
+fn chains(days: impl Iterator<Item = i32>) -> (u64, u64) {
+    let (mut current, mut best, mut length, mut last) = (0, 0, 0, -100);
+    for d in days.filter(|d| *d >= 0) {
+        length = if d == last + 1 { length + 1 } else { 1 };
+        best = best.max(length);
+        if d + 1 - length as i32 <= 1 {
+            current = length
+        }
+        last = d;
+    }
+    (current, best)
+}
+#[test]
+fn streaks() {
+    assert_eq!(chains([0, 1, 4, 5, 6].into_iter()), (2, 3));
+    assert_eq!(chains(1..8), (7, 7));
+    assert_eq!(chains(3..33), (0, 30));
+}
 fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
 }
@@ -168,7 +199,9 @@ pub unsafe fn paint(w: HWND, a: &mut App) {
         (0xffffff, 0xf3f6fa, 0x192532, 0x5b6979, 0xe4e9ef, 0xe2ebf7)
     };
     let accent = if night {
-        [0x81beff, 0x69ddca, 0xffbd75, 0xff96ca, 0xbba1ff, 0xced6e1][a.color]
+        [
+            0x81beff, 0x69ddca, 0xffbd75, 0xff96ca, 0xbba1ff, 0xced6e1, 0x98de89,
+        ][a.color]
     } else {
         COLORS[a.color]
     };
@@ -260,8 +293,8 @@ pub unsafe fn paint(w: HWND, a: &mut App) {
         );
         g.text(72, 21, 100, "星屿", 21, ink, true);
         g.text(73, 45, 100, "StarIsle", 13, sub, false);
-        let names = ["今日概览", "应用管理", "设置"];
-        for (i, y) in [104, 153, 520].into_iter().enumerate() {
+        let names = PAGES;
+        for (i, y) in [104, 153, 520, 202, 251, 300, 349].into_iter().enumerate() {
             let active = a.page == i;
             if active {
                 g.fill(10, y, 160, 43, tint, 7);
@@ -271,7 +304,10 @@ pub unsafe fn paint(w: HWND, a: &mut App) {
                 27,
                 y + 7,
                 28,
-                ["\u{e9d9}", "\u{e71d}", "\u{e713}"][i],
+                [
+                    "\u{e9d9}", "\u{e71d}", "\u{e713}", "\u{e916}", "\u{e734}", "\u{e9d2}",
+                    "\u{e774}",
+                ][i],
                 17,
                 if active { accent } else { sub },
                 false,
@@ -439,7 +475,7 @@ pub unsafe fn paint(w: HWND, a: &mut App) {
                     let y = 145 + 49 * j as i32;
                     g.fill(218, y + 48, 665, 1, line, 0);
                     g.text(227, y + 10, 172, n, 14, ink, false);
-                    g.text(413, y + 10, 106, CAT[i.cat], 14, accent, false);
+                    g.text(413, y + 10, 106, &a.categories[i.cat], 14, accent, false);
                     g.hit(403, y, 113, 47, Action::Category(n.clone()));
                     g.text(536, y + 10, 102, KIND[i.kind], 14, accent, false);
                     g.hit(524, y, 110, 47, Action::Kind(n.clone()));
@@ -479,6 +515,443 @@ pub unsafe fn paint(w: HWND, a: &mut App) {
                     }
                 }
             }
+            3 => {
+                let c = &a.clock;
+                for (j, n) in focus::MODES.iter().enumerate() {
+                    let x = 218 + 166 * j as i32;
+                    if c.mode == j {
+                        g.fill(x, 104, 150, 40, tint, 6)
+                    }
+                    g.text(
+                        x + 38,
+                        110,
+                        109,
+                        n,
+                        16,
+                        if c.mode == j { accent } else { sub },
+                        c.mode == j,
+                    );
+                    g.hit(x, 104, 150, 40, Action::Focus(j));
+                }
+                g.text(
+                    220,
+                    193,
+                    431,
+                    if c.task.is_empty() {
+                        "未命名任务"
+                    } else {
+                        &c.task
+                    },
+                    18,
+                    ink,
+                    true,
+                );
+                g.text(771, 193, 110, "编辑任务", 15, accent, false);
+                g.hit(751, 184, 129, 44, Action::Focus(6));
+                g.text(218, 246, 455, &c.label(), 54, ink, true);
+                g.text(
+                    656,
+                    264,
+                    220,
+                    &format!("{}    已完成 {} 轮", c.state(), c.rounds),
+                    16,
+                    sub,
+                    false,
+                );
+                g.fill(220, 332, 661, 6, line, 3);
+                let span = if c.mode == 1 { c.goal * 60 } else { c.span() };
+                let progress = (661 * c.elapsed / span).min(661);
+                if progress > 0 {
+                    g.fill(220, 332, progress as i32, 6, accent, 3)
+                }
+                g.fill(220, 372, 144, 45, primary, 6);
+                g.text(
+                    260,
+                    380,
+                    110,
+                    if c.running {
+                        "暂停计时"
+                    } else if c.elapsed > 0 && !c.done {
+                        "继续计时"
+                    } else {
+                        "开始专注"
+                    },
+                    16,
+                    0xffffff,
+                    true,
+                );
+                g.hit(220, 372, 144, 45, Action::Focus(4));
+                for (x, s, k) in [
+                    (396, "重置", 5),
+                    (
+                        518,
+                        if c.mini.is_null() {
+                            "迷你浮窗"
+                        } else {
+                            "关闭浮窗"
+                        },
+                        9,
+                    ),
+                    (
+                        693,
+                        if c.sound.is_empty() {
+                            "声音   静音"
+                        } else {
+                            "声音   已开启"
+                        },
+                        10,
+                    ),
+                ] {
+                    g.text(x, 380, 171, s, 15, accent, false);
+                    g.hit(x - 7, 372, 117, 45, Action::Focus(k));
+                }
+                g.fill(218, 468, 665, 1, line, 0);
+                g.text(
+                    220,
+                    495,
+                    330,
+                    &format!("今日专注    {}", duration(c.today)),
+                    17,
+                    ink,
+                    true,
+                );
+                if c.mode != 1 {
+                    g.text(
+                        632,
+                        495,
+                        250,
+                        &format!("单轮时长    {}", duration(c.target * 60)),
+                        16,
+                        accent,
+                        false,
+                    );
+                    g.hit(620, 486, 247, 46, Action::Focus(7));
+                }
+                g.text(
+                    220,
+                    553,
+                    630,
+                    [
+                        "每四轮结束一组，轮间休息 5min",
+                        "累计本次专注时间",
+                        "本轮结束后自动停止",
+                        "轮间休息 5min，循环至手动停止",
+                    ][c.mode],
+                    14,
+                    sub,
+                    false,
+                );
+            }
+            4 => {
+                let c = &a.clock;
+                let hist=a.db.run(&format!("select day,sec/900,leaves,met,cast(julianday({})-julianday(day) as integer) from focus order by day desc",q(&a.day))).unwrap_or_default();
+                let (mut mins, mut skips, mut goals) = (0u64, 0u64, 0u64);
+                let (streak, best) = chains(
+                    hist.iter()
+                        .filter(|row| row[3] == "1")
+                        .filter_map(|row| row[4].parse::<i32>().ok()),
+                );
+                for row in hist {
+                    if row[0] != a.day {
+                        mins += row[1].parse::<u64>().unwrap_or(0);
+                        skips += row[2].parse::<u64>().unwrap_or(0);
+                    }
+                    if row[3] == "1" {
+                        goals += 3
+                    }
+                }
+                mins += c.today / 900;
+                skips += c.leaves;
+                let stars = mins + skips + goals;
+                let level = stars / 20 + 1;
+                g.fill(218, 101, 666, 183, [0x102435, 0x101626, 0x322743][a.sky], 8);
+                if a.sky != 0 {
+                    let (light, shade) = if a.sky == 1 {
+                        (0xb7cede, 0x365072)
+                    } else {
+                        (0xffc897, 0xb55076)
+                    };
+                    g.fill(666, 138, 108, 108, light, 54);
+                    g.fill(670, 142, 104, 104, shade, 52);
+                    for i in 0..187 {
+                        let x = 626 + i;
+                        let y = 206 - i * 27 / 187;
+                        if i > 44 && i < 155 || i % 2 == 0 {
+                            g.fill(x, y, 2, 2, light, 1)
+                        }
+                    }
+                }
+                for j in 0..77 {
+                    let x = 229 + (j * 367 + 38) % 634;
+                    let y = 113 + (j * j * 41 + j * 17) % 154;
+                    if x > 520 || y > 243 {
+                        g.fill(x, y, 2, 2, 0x6184a1, 1)
+                    }
+                }
+                for j in 0..stars.min(42) as i32 {
+                    let x = 546 + (j * 119 + j * j * 17) % 304;
+                    let y = 125 + (j * 47 + j * j * 3) % 131;
+                    g.fill(x - 4, y, 9, 1, 0xfce0a4, 0);
+                    g.fill(x, y - 4, 1, 9, 0xffe6ac, 0);
+                }
+                g.text(
+                    244,
+                    127,
+                    273,
+                    &format!("星屿等级    Lv. {level}"),
+                    16,
+                    0x9fcbf6,
+                    true,
+                );
+                g.text(242, 166, 290, &format!("{stars}  颗星"), 35, 0xffffff, true);
+                g.text(
+                    245,
+                    226,
+                    290,
+                    &format!("连续达标   {streak} 天"),
+                    15,
+                    0xb7d3e5,
+                    false,
+                );
+                g.text(220, 310, 234, "每日专注目标", 17, ink, true);
+                g.text(
+                    636,
+                    310,
+                    233,
+                    &format!(
+                        "{}  /  {}    修改",
+                        duration(c.today),
+                        duration(c.goal * 60)
+                    ),
+                    15,
+                    accent,
+                    false,
+                );
+                g.hit(626, 303, 250, 44, Action::Focus(8));
+                g.fill(219, 358, 661, 6, line, 3);
+                let progress = (661 * c.today / (c.goal * 60)).min(661);
+                if progress > 0 {
+                    g.fill(219, 358, progress as i32, 6, 0x23b899, 3)
+                }
+                g.text(219, 390, 250, "星星来源", 17, ink, true);
+                for (j, (n, v)) in [("专注积累", mins), ("主动离开", skips), ("目标达成", goals)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    g.text(
+                        219 + 223 * j as i32,
+                        437,
+                        210,
+                        &format!("{n}    {v}"),
+                        15,
+                        sub,
+                        false,
+                    );
+                }
+                g.text(219, 502, 270, "天体图鉴与徽章", 17, ink, true);
+                for (j, (n, unlocked)) in [
+                    ("晨星", stars > 0),
+                    ("月湾", stars >= 10),
+                    ("潮汐星", stars >= 50),
+                    ("七日彗星", best >= 7),
+                    ("月恒星云", best >= 30),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    g.text(
+                        219 + 133 * j as i32,
+                        551,
+                        131,
+                        &format!("{} {n}", if unlocked { "★" } else { "☆" }),
+                        14,
+                        if unlocked { accent } else { sub },
+                        unlocked,
+                    )
+                }
+            }
+            5 => {
+                let r = &a.report;
+                let (s, e) = r.bounds(&a.db, &a.day);
+                g.text(
+                    218,
+                    90,
+                    331,
+                    &format!("{}    {}   至   {}", report::PERIODS[r.period], s, e),
+                    14,
+                    accent,
+                    true,
+                );
+                g.hit(210, 82, 333, 44, Action::Report(0));
+                for (i, n) in report::VIEWS.iter().enumerate() {
+                    let x = 218 + 112 * i as i32;
+                    if r.view == i {
+                        g.fill(x, 143, 102, 36, tint, 5)
+                    }
+                    g.text(
+                        x + 16,
+                        147,
+                        84,
+                        n,
+                        15,
+                        if r.view == i { accent } else { sub },
+                        r.view == i,
+                    );
+                    g.hit(x, 143, 102, 36, Action::Report(i + 1));
+                }
+                let rows = r.rows(a);
+                let count = if r.view == 5 { 84 } else { 8 };
+                if r.view == 5 {
+                    let sql=format!("with recursive days(d) as (select {} union all select date(d,'-1 day') from days where d>{} limit 3660) select d,strftime('%w',d) from days limit 84 offset {}",q(&e),q(&s),a.offset);
+                    let days = a.db.run(&sql).unwrap_or_default();
+                    let mut week = 0;
+                    for row in days.iter() {
+                        let t = rows
+                            .iter()
+                            .find(|v| v.0 == row[0])
+                            .map(|v| v.1)
+                            .unwrap_or(0);
+                        let dow = row[1].parse::<i32>().unwrap_or(0);
+                        let x = 815 - week * 48;
+                        let y = 218 + dow * 39;
+                        g.fill(
+                            x,
+                            y,
+                            43,
+                            34,
+                            match t {
+                                0 => rail,
+                                1..=3600 => tint,
+                                3601..=10800 => 0x387e99,
+                                _ => 0x146261,
+                            },
+                            4,
+                        );
+                        g.text(
+                            x + 6,
+                            y + 3,
+                            38,
+                            &row[0][5..],
+                            12,
+                            if t > 3600 { 0xffffff } else { ink },
+                            false,
+                        );
+                        if dow == 0 {
+                            week += 1;
+                        }
+                    }
+                    g.text(
+                        220,
+                        498,
+                        580,
+                        "按日统计       浅色  1h 内         蓝色  1 至 3h         绿色  超过 3h",
+                        14,
+                        sub,
+                        false,
+                    );
+                } else {
+                    g.text(220, 194, 150, "名称", 14, sub, false);
+                    g.text(645, 194, 100, "本期", 14, sub, false);
+                    g.text(774, 194, 95, "上期", 14, sub, false);
+                    for (j, (n, t, p)) in rows.iter().skip(a.offset).take(count).enumerate() {
+                        let y = 230 + j as i32 * 38;
+                        g.text(220, y, 263, n, 14, ink, false);
+                        g.fill(485, y + 10, 124, 5, line, 2);
+                        if *t > 0 {
+                            g.fill(
+                                485,
+                                y + 10,
+                                (124 * t / rows[0].1.max(1)).max(3) as i32,
+                                5,
+                                accent,
+                                2,
+                            )
+                        }
+                        g.text(645, y, 121, &duration(*t), 14, ink, false);
+                        g.text(774, y, 116, &duration(*p), 14, sub, false);
+                    }
+                    if rows.is_empty() {
+                        g.text(220, 255, 400, "所选时段没有记录", 15, sub, false);
+                    }
+                }
+                for (x, n, k) in [
+                    (218, "导出 CSV", 7),
+                    (328, "导出 JSON", 8),
+                    (458, "分时清理", 9),
+                    (569, "保留期限", 10),
+                ] {
+                    g.text(x, 570, 107, n, 14, accent, false);
+                    g.hit(x - 3, 561, 104, 43, Action::Report(k));
+                }
+                let len = if r.view == 5 {
+                    a.db.run(&format!(
+                        "select cast(julianday({})-julianday({})+1 as int)",
+                        q(&e),
+                        q(&s)
+                    ))
+                    .and_then(|v| v[0][0].parse::<usize>().ok())
+                    .unwrap_or(0)
+                } else {
+                    rows.len()
+                };
+                for (x, enabled, step, icon) in [
+                    (775, a.offset > 0, -1, "\u{e76b}"),
+                    (843, a.offset + count < len, 1, "\u{e76c}"),
+                ] {
+                    g.text(
+                        x,
+                        570,
+                        32,
+                        icon,
+                        16,
+                        if enabled { accent } else { line },
+                        false,
+                    );
+                    if enabled {
+                        g.hit(x - 9, 560, 43, 44, Action::Next(step * count as i32))
+                    }
+                }
+            }
+            6 => {
+                g.text(219, 117, 315, "浏览器扩展", 18, ink, true);
+                for (j, n) in browser::BROWSERS.iter().enumerate() {
+                    let x = 221 + j as i32 * 212;
+                    g.fill(x, 170, 191, 44, fill, 6);
+                    g.text(x + 16, 177, 125, n, 17, accent, true);
+                    g.text(x + 157, 180, 22, "\u{e70d}", 14, accent, false);
+                    g.hit(x, 170, 191, 44, Action::Browser(j));
+                }
+                for (x, n, j) in [(220, "添加网站规则", 3), (432, "管理已有规则", 4)] {
+                    g.text(x, 243, 205, n, 15, accent, false);
+                    g.hit(x, 232, 190, 47, Action::Browser(j));
+                }
+                g.fill(219, 302, 661, 1, line, 0);
+                g.text(220, 346, 230, "AI 辅助分类", 18, ink, true);
+                let model = a.db.get("model");
+                g.text(
+                    220,
+                    406,
+                    650,
+                    if a.job.is_some() {
+                        "正在请求分类…"
+                    } else if model.is_empty() {
+                        "未配置"
+                    } else {
+                        &model
+                    },
+                    15,
+                    sub,
+                    false,
+                );
+                for (j, n) in ["配置服务", "测试连接", "预览待分类应用"]
+                    .iter()
+                    .enumerate()
+                {
+                    let x = 220 + 212 * j as i32;
+                    g.text(x, 468, 184, n, 15, accent, false);
+                    g.hit(x, 459, 190, 47, Action::Ai(j));
+                }
+            }
             _ => {
                 for (y, title) in [
                     (121, "外观模式"),
@@ -516,6 +989,19 @@ pub unsafe fn paint(w: HWND, a: &mut App) {
                     g.fill(x, 195, 28, 28, c, 14);
                     g.hit(x - 3, 192, 35, 35, Action::Color(i))
                 }
+                for (i, (y, label, value)) in [
+                    (269, "启动页", PAGES[a.start]),
+                    (343, "空闲暂停", IDLE[a.idle_idx]),
+                    (491, "星空风格", SKY[a.sky]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    g.text(640, y, 94, label, 14, sub, false);
+                    g.text(741, y, 112, value, 15, accent, false);
+                    g.text(854, y + 1, 24, "\u{e70d}", 13, accent, false);
+                    g.hit(635, y - 6, 242, 44, Action::Option(i));
+                }
                 for (y, label, cmd) in [
                     (
                         269,
@@ -549,7 +1035,15 @@ pub unsafe fn paint(w: HWND, a: &mut App) {
                     );
                     g.hit(462, y - 6, 150, 43, cmd);
                 }
-                g.text(219, 577, 470, "StarIsle  0.2.0     GPL-3.0", 13, sub, false);
+                g.text(
+                    219,
+                    577,
+                    470,
+                    concat!("StarIsle  ", env!("CARGO_PKG_VERSION"), "     GPL-3.0"),
+                    13,
+                    sub,
+                    false,
+                );
             }
         }
         if a.failed {

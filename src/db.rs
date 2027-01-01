@@ -30,6 +30,19 @@ pub fn q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 impl Db {
+    pub fn get(&self, key: &str) -> String {
+        self.run(&format!("select v from kv where k={}", q(key)))
+            .and_then(|r| r.into_iter().flatten().next())
+            .unwrap_or_default()
+    }
+    pub fn put(&self, key: &str, val: &str) -> bool {
+        self.run(&format!(
+            "insert or replace into kv values({},{})",
+            q(key),
+            q(val)
+        ))
+        .is_some()
+    }
     pub fn new(file: &str) -> Option<Self> {
         unsafe {
             let mut db = Self(null_mut());

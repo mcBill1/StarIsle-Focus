@@ -11,6 +11,7 @@ public class StarTest {
  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w,int show);
  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
+ [DllImport("user32.dll")] public static extern IntPtr GetLastActivePopup(IntPtr w);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr w);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr w,int m,int a,int b);
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr w,out Rect r);
@@ -87,6 +88,27 @@ try{
  Get-AppView overview
  Invoke-AppClick 76 169
  Get-AppView apps
+ Invoke-AppClick 75 222
+ Invoke-AppClick 798 202
+ $dialog=[StarTest]::GetLastActivePopup($w)
+ if($dialog -eq $w -or $dialog -eq [IntPtr]::Zero){throw 'Missing task prompt'}
+ $field=[StarTest]::FindWindowEx($dialog,[IntPtr]::Zero,"Edit",[IntPtr]::Zero)
+ if($field -eq [IntPtr]::Zero){throw 'No task field'}
+ [StarTest]::SetWindowText($field,'Reading')
+ [void][StarTest]::PostMessage($dialog,273,1,0)
+ Start-Sleep -Milliseconds 350
+ Invoke-AppClick 461 119
+ Invoke-AppClick 282 393
+ Get-AppView focus
+ Invoke-AppClick 282 393
+ Invoke-AppClick 75 269
+ Get-AppView stars
+ Invoke-AppClick 75 319
+ Get-AppView report
+ Invoke-AppClick 812 164
+ Get-AppView calendar
+ Invoke-AppClick 75 370
+ Get-AppView services
  Invoke-AppClick 73 544
  Get-AppView settings
  Invoke-AppClick 630 134

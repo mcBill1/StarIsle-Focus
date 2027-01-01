@@ -369,6 +369,15 @@ unsafe extern "system" fn procedure(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LR
                 return 0;
             }
             if PtInRect(&leave, pt) != 0 {
+                if a.cover.cap > 0
+                    && a.clock
+                        .cooldown
+                        .is_none_or(|t| t.elapsed().as_secs() >= 300)
+                {
+                    a.clock.cooldown = Some(Instant::now());
+                    a.clock.leaves += 1;
+                    a.clock.save(&a.db, &a.day);
+                }
                 a.cover.hide();
                 ShowWindowAsync(fg, SW_MINIMIZE);
             } else if PtInRect(&allow, pt) != 0 && a.cover.cap > 0 {
