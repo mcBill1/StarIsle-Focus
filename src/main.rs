@@ -1,4 +1,7 @@
 #![windows_subsystem = "windows"]
+mod limits;
+mod privacy;
+use privacy::{Gate, Mode};
 mod db;
 mod ui;
 mod watch;
@@ -51,11 +54,15 @@ fn category(name: &str) -> usize {
 }
 #[derive(Default)]
 struct Item {
+    rule: limits::Rule,
     cat: usize,
     kind: usize,
     secs: u64,
 }
 struct App {
+    gate: Gate,
+    cover: limits::Cover,
+    redraw: Instant,
     db: Db,
     day: String,
     hour: usize,
@@ -76,13 +83,19 @@ struct App {
 }
 #[derive(Clone)]
 enum Action {
+    Rule(String),
+    Password,
+    Lock,
+    LockPC,
+    Submit,
+    Cancel,
     Scan,
     Page(usize),
     Pause,
     Next(i32),
     Category(String),
     Kind(String),
-    Theme,
+    Theme(usize),
     Color(usize),
     Add,
     Clear,
@@ -92,7 +105,11 @@ enum Action {
 impl App {
     fn load(db: Db, icon: HICON) -> Self {
         let (day, hour) = date();
+        db.run("CREATE TABLE IF NOT EXISTS limits(name TEXT PRIMARY KEY,once_max INTEGER,daily INTEGER,times INTEGER,day TEXT,cnt INTEGER)");
         let mut a = Self {
+            gate: Gate::load(&db),
+            cover: limits::Cover::default(),
+            redraw: Instant::now(),
             paused: db.read("pause") > 0,
             locked: false,
             last: Instant::now(),
@@ -121,8 +138,23 @@ impl App {
                     cat: r[1].parse::<usize>().unwrap_or(0) % 7,
                     kind: r[2].parse::<usize>().unwrap_or(0) % 4,
                     secs: 0,
+                    rule: Default::default(),
                 },
             );
+        }
+        for r in a.db.run("select * from limits").unwrap_or_default() {
+            let count = if r[4] == a.day {
+                r[5].parse().unwrap_or(0)
+            } else {
+                0
+            };
+            a.ensure(&r[0]).rule = limits::Rule {
+                max: r[1].parse().unwrap_or(0),
+                daily: r[2].parse().unwrap_or(0),
+                times: r[3].parse().unwrap_or(0),
+                count,
+                left: 0,
+            };
         }
         for r in
             a.db.run(&format!(
@@ -198,7 +230,7 @@ impl App {
             self.flush()
         }
     }
-    fn tick(&mut self) {
+    unsafe fn tick(&mut self, w: HWND) {
         let (d, h) = date();
         if self.day != d || self.hour != h {
             self.flush();
@@ -209,7 +241,9 @@ impl App {
                 self.day = d;
                 self.bars = [0; 24];
                 for i in self.items.values_mut() {
-                    i.secs = 0
+                    i.secs = 0;
+                    i.rule.count = 0;
+                    i.rule.left = 0;
                 }
             }
             self.hour = h
@@ -221,9 +255,29 @@ impl App {
         self.last += std::time::Duration::from_secs(t);
         if self.paused || self.locked || t > 5 || watch::idle() {
             self.flush();
+            if self.paused || self.locked {
+                self.cover.hide()
+            }
             return;
         }
-        self.record(watch::visible(), t)
+        let mut visible = watch::visible();
+        if self.items.values().any(|i| i.rule.on()) || !self.cover.target.is_null() {
+            let fg = GetForegroundWindow();
+            let active = watch::name_for(fg);
+            visible.retain(|name| {
+                let Some(i) = self.items.get_mut(name) else {
+                    return true;
+                };
+                if !i.rule.on() {
+                    return true;
+                }
+                active.as_ref() == Some(name) && i.rule.consume(t)
+            });
+            self.record(visible, t);
+            limits::tick(w, self, fg, active);
+        } else {
+            self.record(visible, t)
+        }
     }
 }
 unsafe fn tray(w: HWND, a: &App, op: u32) -> bool {
@@ -267,7 +321,43 @@ unsafe fn show(w: HWND) {
     SetForegroundWindow(w);
 }
 unsafe fn act(w: HWND, a: &mut App, action: Action) {
+    if a.gate.mode != Mode::Open
+        && !matches!(
+            action,
+            Action::Show | Action::Submit | Action::Cancel | Action::LockPC | Action::Quit
+        )
+    {
+        show(w);
+        return;
+    }
+    a.hits.clear();
     match action {
+        Action::LockPC => {
+            if windows_sys::Win32::System::Shutdown::LockWorkStation() == 0 {
+                MessageBoxW(
+                    w,
+                    wide("请使用 Win + L 锁定电脑").as_ptr(),
+                    wide("星屿").as_ptr(),
+                    MB_OK,
+                );
+            }
+        }
+        Action::Rule(n) => limits::configure(w, a, n),
+        Action::Password => a.gate.begin(
+            w,
+            if a.gate.enabled() {
+                Mode::Remove
+            } else {
+                Mode::New
+            },
+        ),
+        Action::Lock => a.gate.relock(w),
+        Action::Submit => a.gate.submit(w, &a.db),
+        Action::Cancel => {
+            if a.gate.mode != Mode::Locked {
+                a.gate.begin(w, Mode::Open)
+            }
+        }
         Action::Quit => {
             PostMessageW(w, WM_APP + 3, 0, 0);
         }
@@ -280,6 +370,9 @@ unsafe fn act(w: HWND, a: &mut App, action: Action) {
         Action::Pause => {
             a.flush();
             a.paused = !a.paused;
+            if a.paused {
+                a.cover.hide()
+            }
             a.last = Instant::now();
             a.failed = !a.db.set("pause", a.paused as _);
             tray(w, a, NIM_MODIFY);
@@ -293,14 +386,16 @@ unsafe fn act(w: HWND, a: &mut App, action: Action) {
         Action::Kind(n) => {
             if let Some(v) = menu(w, &KIND) {
                 a.ensure(&n).kind = v;
+                if v == 3 {
+                    a.ensure(&n).rule = Default::default();
+                    a.db.run(&format!("delete from limits where name={}", q(&n)));
+                }
                 a.save(&n)
             }
         }
-        Action::Theme => {
-            if let Some(v) = menu(w, &["跟随系统", "浅色", "深色"]) {
-                a.theme = v;
-                a.failed = !a.db.set("theme", v)
-            }
+        Action::Theme(v) => {
+            a.theme = v;
+            a.failed = !a.db.set("theme", v)
         }
         Action::Color(i) => {
             a.color = i;
@@ -377,16 +472,41 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
     let a = &mut *app;
     match m {
         WM_TIMER => {
-            a.tick();
-            if IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
+            let empty = a.bars.iter().all(|b| *b == 0);
+            let count = a.items.len();
+            let hour = a.hour;
+            a.tick(w);
+            let changed =
+                empty != a.bars.iter().all(|b| *b == 0) || count != a.items.len() || hour != a.hour;
+            if a.gate.mode == Mode::Open
+                && IsWindowVisible(w) != 0
+                && IsIconic(w) == 0
+                && (changed || a.redraw.elapsed().as_secs() >= 60)
+            {
+                a.redraw = Instant::now();
                 InvalidateRect(w, null_mut(), 0);
             }
         }
         WM_PAINT => ui::paint(w, a),
+        WM_SETFOCUS => a.gate.focus(),
+        WM_SIZE if k == SIZE_MINIMIZED as usize => {
+            a.hits.clear();
+            a.gate.relock(w);
+        }
+        WM_SIZE | WM_SHOWWINDOW | WM_SETTINGCHANGE => {
+            InvalidateRect(w, null_mut(), 1);
+        }
+        msg if msg == WM_APP + 4 => act(w, a, Action::Submit),
+        msg if msg == WM_APP + 5 => act(w, a, Action::Cancel),
         WM_ERASEBKGND => return 1,
         WM_WTSSESSION_CHANGE => {
             if k == 7 || k == 8 {
                 a.locked = k == 7;
+                if a.locked {
+                    a.hits.clear();
+                    a.gate.relock(w);
+                    a.cover.hide()
+                }
                 a.flush();
                 a.last = Instant::now()
             }
@@ -404,6 +524,8 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
             }
         }
         WM_CLOSE => {
+            a.hits.clear();
+            a.gate.relock(w);
             a.flush();
             if tray(w, a, NIM_MODIFY) {
                 ShowWindow(w, SW_HIDE);
@@ -427,16 +549,25 @@ unsafe extern "system" fn wnd(w: HWND, m: u32, k: WPARAM, l: LPARAM) -> LRESULT 
                         } else {
                             "暂停记录"
                         },
+                        "锁定电脑",
                         "退出星屿",
                     ],
                 ) {
-                    act(w, a, [Action::Show, Action::Pause, Action::Quit][i].clone())
+                    act(
+                        w,
+                        a,
+                        [Action::Show, Action::Pause, Action::LockPC, Action::Quit][i].clone(),
+                    )
                 }
             }
             _ => (),
         },
         msg if msg == WM_APP + 3 => {
             a.flush();
+            a.gate.clear();
+            if !a.cover.hwnd.is_null() {
+                DestroyWindow(a.cover.hwnd);
+            }
             tray(w, a, NIM_DELETE);
             WTSUnRegisterSessionNotification(w);
             SetWindowLongPtrW(w, GWLP_USERDATA, 0);
@@ -482,6 +613,7 @@ fn main() {
             ..zeroed()
         };
         RegisterClassW(&wc);
+        limits::register();
         let mut work: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
         let scale = (GetDpiForSystem() as f32 / 96.)
@@ -494,7 +626,7 @@ fn main() {
             0,
             class.as_ptr(),
             wide("星屿  ·  StarIsle").as_ptr(),
-            WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX & !WS_THICKFRAME,
+            WS_CLIPCHILDREN | WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX & !WS_THICKFRAME,
             (work.right + work.left - width) / 2,
             (work.bottom + work.top - height) / 2,
             width,
@@ -509,12 +641,42 @@ fn main() {
         }
         SetWindowLongPtrW(w, GWLP_USERDATA, &mut a as *mut _ as isize);
         WTSRegisterSessionNotification(w, 0);
+        a.get_mut().gate.init(w);
         SetTimer(w, 1, 2000, None);
         if !tray(w, &a.borrow(), NIM_ADD) || !std::env::args().any(|v| v == "--tray") {
             show(w)
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN && a.borrow().gate.edits.contains(&msg.hwnd) {
+                match msg.wParam {
+                    13 | 27 => {
+                        SendMessageW(
+                            w,
+                            if msg.wParam == 13 {
+                                WM_APP + 4
+                            } else {
+                                WM_APP + 5
+                            },
+                            0,
+                            0,
+                        );
+                        continue;
+                    }
+                    9 => {
+                        let edits = &a.borrow().gate.edits;
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(
+                            edits[if edits.len() > 1 && msg.hwnd == edits[0] {
+                                1
+                            } else {
+                                0
+                            }],
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
